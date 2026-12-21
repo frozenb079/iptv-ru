@@ -2,6 +2,7 @@
 
 Запуск: python build.py  (stdlib, Python 3.10+). Самопроверка: python build.py --test
 """
+import os
 import re
 import sys
 import urllib.request
@@ -150,11 +151,16 @@ def main():
     with ThreadPoolExecutor(64) as pool:
         alive = [e for e in pool.map(probe, raw) if e]
     fixed = [{**e, "fixed": True, "n": i} for i, e in enumerate(parse(FEDERAL))]
+    if not os.environ.get("GITHUB_ACTIONS"):  # с ПК в РФ федеральные проверяемы: мёртвые выкидываем
+        with ThreadPoolExecutor(len(fixed)) as pool:
+            checked = list(pool.map(probe, fixed))
+        print("Федеральные:", ", ".join(f"{line_name(e['extinf'])} {'OK' if c else 'НЕТ'}" for e, c in zip(fixed, checked)))
+        fixed = [e for e in checked if e]
     best = pick_best(alive + fixed)
     if len(best) - len(fixed) < 50:  # источник или сеть легли: не затираем рабочий плейлист пустым
         sys.exit(f"Слишком мало живых каналов ({len(best)}), {OUT.name} не изменён")
     tmp = OUT.with_suffix(".tmp")
-    tmp.write_text(render(best), encoding="utf-8")
+    tmp.write_text(render(best), encoding="utf-8", newline="\n")  # без CRLF на Windows: иначе diff на весь файл
     tmp.replace(OUT)
     hd = sum(e["height"] >= 720 for e in best)
     print(f"Потоков: {len(raw)}, живых: {len(alive)}, каналов: {len(best)} (HD: {hd}) -> {OUT}")
