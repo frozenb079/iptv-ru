@@ -13,6 +13,9 @@ SOURCES = [
     "https://iptv-org.github.io/iptv/countries/ru.m3u",
     "https://iptv-org.github.io/iptv/languages/rus.m3u",
 ]
+# Второй открытый каталог: свои ссылки на Первый, СТС, ТНТ, РЕН и др. Берём только группу Russia;
+# tvg-chno 1–21 там = общероссийские каналы (первый и второй мультиплексы + РЕН, Пятница и т.д.).
+FREE_TV = "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"
 OUT = Path(__file__).with_name("ru-best.m3u")
 # Официальные потоки каналов, открытые для всех. Доступны только из РФ, поэтому включаются без проверки
 # (сборка идёт на зарубежном сервере GitHub). Первый, ТНТ, СТС, РЕН и др. идут через одноразовые сессии
@@ -37,10 +40,10 @@ http://hls.mirtv.cdnvideo.ru/mirtv-parampublish/mir24_2500/playlist.m3u8
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36"
 
 
-def fetch(url, headers=None, timeout=10):
+def fetch(url, headers=None, timeout=10, limit=256_000):  # limit: от потока хватит начала, каталог читаем целиком (-1)
     req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read(256_000).decode("utf-8", "replace")
+        return r.read(limit).decode("utf-8", "replace")
 
 
 def parse(text):
@@ -99,14 +102,37 @@ def probe(e):
     return e
 
 
+def free_tv(entries):
+    """-> (российские записи Free-TV, {key: tvg-chno общероссийских каналов})."""
+    ru = [e for e in entries if 'group-title="Russia"' in e["extinf"]]
+    fed = {}
+    for e in ru:
+        chno = re.search(r'tvg-chno="(\d+)"', e["extinf"])
+        if chno and int(chno.group(1)) <= 21:
+            fed.setdefault(e["key"], int(chno.group(1)))
+        e["extinf"] = set_group(e["extinf"], "General")
+    return ru, fed
+
+
+def set_group(extinf, group):
+    attrs, _, name = extinf.rpartition(",")
+    attrs = re.sub(r'\s*group-title="[^"]*"', "", attrs)
+    return f'{attrs} group-title="{group}",{name}'
+
+
+def rank(e):
+    return e.get("fixed", False), e["height"], "+" not in line_name(e["extinf"])  # при равном качестве — без сдвига времени
+
+
 def pick_best(entries):
     best = {}
     for e in entries:
-        cur = best.get(e["key"])
-        rank = lambda x: (x.get("fixed", False), x["height"], "+" not in line_name(x["extinf"]))  # при равном качестве — без сдвига времени
-        if cur is None or rank(e) > rank(cur):
+        if e["key"] not in best or rank(e) > rank(best[e["key"]]):
             best[e["key"]] = e
-    return sorted(best.values(), key=lambda e: line_name(e["extinf"]).lower())
+    by_url = {}  # один поток под разными tvg-id в разных каталогах — это один канал
+    for e in sorted(best.values(), key=rank, reverse=True):
+        by_url.setdefault(e["url"], e)
+    return sorted(by_url.values(), key=lambda e: line_name(e["extinf"]).lower())
 
 
 # Порядок = порядок групп в IPTV Pro; неизвестные категории уходят в «Разное».
@@ -126,11 +152,12 @@ ORDER = list(dict.fromkeys([*GROUPS.values(), "Разное"]))
 def adapt(e):
     """EXTINF под IPTV Pro: одна русская группа, имя без «(1080p)», «[Geo-blocked]»."""
     cat = re.search(r'group-title="([^";]*)', e["extinf"])
-    group = GROUPS.get(cat and cat.group(1), "Разное")
-    attrs, _, name = e["extinf"].rpartition(",")
-    attrs = re.sub(r'\s*group-title="[^"]*"', "", attrs)
-    name = re.sub(r"\s*(\(\d{3,4}[pi]\)|\[[^\]]*\])", "", name).strip()
-    return group, f'{attrs} group-title="{group}",{name}'
+    cat = cat and cat.group(1)
+    group = GROUPS.get(cat) or (cat if cat in ORDER else "Разное")  # уже русская группа — из прошлого плейлиста
+    extinf = set_group(e["extinf"], group)
+    attrs, _, name = extinf.rpartition(",")
+    name = re.sub(r"\s*(\(\d{3,4}[pi]\)|\[[^\]]*\]|[\u24b6-\u24e9])", "", name).strip()  # Ⓢ Ⓖ Ⓨ — пометки Free-TV
+    return group, f"{attrs},{name}"
 
 
 def render(entries):
@@ -142,28 +169,38 @@ def render(entries):
 
 
 def main():
+    local = not os.environ.get("GITHUB_ACTIONS")
     raw, seen = [], set()
-    for src in SOURCES:
-        for e in parse(fetch(src, timeout=30)):
-            if e["url"] not in seen:
-                seen.add(e["url"])
-                raw.append(e)
+    ftv, fed = free_tv(parse(fetch(FREE_TV, timeout=30, limit=-1)))
+    for e in [*ftv, *(e for src in SOURCES for e in parse(fetch(src, timeout=30, limit=-1)))]:
+        if e["url"] not in seen:
+            seen.add(e["url"])
+            raw.append(e)
+    fixed = [{**e, "fixed": True} for e in parse(FEDERAL)]
+    for i, e in enumerate(fixed):
+        fed.setdefault(e["key"], 30 + i)
+    if local:  # с ПК в РФ официальные федеральные проверяемы; на GitHub (не РФ) берём их без проверки
+        raw += fixed
     with ThreadPoolExecutor(64) as pool:
         alive = [e for e in pool.map(probe, raw) if e]
-    fixed = [{**e, "fixed": True, "n": i} for i, e in enumerate(parse(FEDERAL))]
-    if not os.environ.get("GITHUB_ACTIONS"):  # с ПК в РФ федеральные проверяемы: мёртвые выкидываем
-        with ThreadPoolExecutor(len(fixed)) as pool:
-            checked = list(pool.map(probe, fixed))
-        print("Федеральные:", ", ".join(f"{line_name(e['extinf'])} {'OK' if c else 'НЕТ'}" for e, c in zip(fixed, checked)))
-        fixed = [e for e in checked if e]
-    best = pick_best(alive + fixed)
-    if len(best) - len(fixed) < 50:  # источник или сеть легли: не затираем рабочий плейлист пустым
-        sys.exit(f"Слишком мало живых каналов ({len(best)}), {OUT.name} не изменён")
+    if len(alive) < 50:  # источник или сеть легли: не затираем рабочий плейлист пустым
+        sys.exit(f"Слишком мало живых потоков ({len(alive)}), {OUT.name} не изменён")
+    best = pick_best(alive + ([] if local else fixed))
+    if not local and OUT.exists():
+        # С GitHub не видно каналов, закрытых для зарубежных IP: найденное с ПК не выкидываем.
+        # Мёртвые из них уйдут при следующем запуске с ПК.
+        keys = {e["key"] for e in best}
+        best += [e for e in parse(OUT.read_text(encoding="utf-8")) if e["key"] not in keys]
+    for e in best:
+        if e["key"] in fed:
+            e["extinf"], e["n"] = set_group(e["extinf"], "Federal"), fed[e["key"]]
     tmp = OUT.with_suffix(".tmp")
     tmp.write_text(render(best), encoding="utf-8", newline="\n")  # без CRLF на Windows: иначе diff на весь файл
     tmp.replace(OUT)
     hd = sum(e["height"] >= 720 for e in best)
     print(f"Потоков: {len(raw)}, живых: {len(alive)}, каналов: {len(best)} (HD: {hd}) -> {OUT}")
+    found = sorted((e for e in best if e["key"] in fed), key=lambda e: e["n"])
+    print(f"Федеральные ({len(found)}):", ", ".join(adapt(e)[1].rpartition(",")[2] for e in found))
 
 
 def selftest():
@@ -187,11 +224,25 @@ http://b/x.m3u8
     assert pick_best([sd_ntv, fed[1]])[0]["url"] == "https://cdn.ntv.ru/ntv0/playlist.m3u8"
     best = pick_best(es)
     assert len(best) == 2 and best[1]["url"] == "http://a/hd.m3u8"
+    twin = {**fed[4], "key": "telekanalzvezda.ru", "fixed": False}
+    assert [e["key"] for e in pick_best([twin, fed[4]])] == ["zvezda.ru"]
     assert "#EXTVLCOPT:http-referrer=https://r/\nhttp://a/hd.m3u8" in render(best)
     assert adapt({"extinf": '#EXTINF:-1 tvg-id="x" group-title="Business;News",100% NEWS (576p) [Geo-blocked]'}) == (
         "Новости", '#EXTINF:-1 tvg-id="x" group-title="Новости",100% NEWS')
     assert adapt({"extinf": "#EXTINF:-1,Без группы"})[0] == "Разное"
     assert max_height("#EXT-X-STREAM-INF:RESOLUTION=1280x720\na\n#EXT-X-STREAM-INF:RESOLUTION=1920x1080\nb") == 1080
+    ftv, fedmap = free_tv(parse("""#EXTM3U
+#EXTINF:-1 tvg-id="ChannelOne.ru" tvg-chno="1" group-title="Russia",Первый канал
+https://x/1.mpd
+#EXTINF:-1 tvg-id="Moskva24.ru" tvg-chno="44" group-title="Russia",Москва 24 Ⓢ
+https://x/m24.m3u8
+#EXTINF:-1 tvg-id="Rai1.it" tvg-chno="1" group-title="Italy",Rai 1
+https://x/rai.m3u8
+"""))
+    assert [e["key"] for e in ftv] == ["channelone.ru", "moskva24.ru"] and fedmap == {"channelone.ru": 1}
+    assert adapt(ftv[1]) == ("Общие", '#EXTINF:-1 tvg-id="Moskva24.ru" tvg-chno="44" group-title="Общие",Москва 24')
+    again = parse(render(ftv))  # плейлист прошлого запуска читается обратно без потери групп
+    assert [adapt(e)[0] for e in again] == ["Общие", "Общие"] and {e["key"] for e in again} == {"channelone.ru", "moskva24.ru"}
     print("selftest ok")
 
 
