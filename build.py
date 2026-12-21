@@ -13,6 +13,26 @@ SOURCES = [
     "https://iptv-org.github.io/iptv/languages/rus.m3u",
 ]
 OUT = Path(__file__).with_name("ru-best.m3u")
+# Официальные потоки каналов, открытые для всех. Доступны только из РФ, поэтому включаются без проверки
+# (сборка идёт на зарубежном сервере GitHub). Первый, ТНТ, СТС, РЕН и др. идут через одноразовые сессии
+# «Витрины» — постоянной ссылки у них нет. Проверено с российского IP 2026-12-21.
+FEDERAL = """
+#EXTINF:-1 tvg-id="Russia1.ru" tvg-logo="https://i.imgur.com/Osd2JHL.png" group-title="Federal",Россия 1 (1080p)
+https://live.smotrim.ru/vgtrk/0/russia1-hd/index.m3u8
+#EXTINF:-1 tvg-id="NTV.ru" tvg-logo="https://i.imgur.com/9r1BKzK.png" group-title="Federal",НТВ (1080p)
+#EXTVLCOPT:http-user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36
+https://cdn.ntv.ru/ntv0/playlist.m3u8
+#EXTINF:-1 tvg-id="RussiaK.ru" tvg-logo="https://upload.wikimedia.org/wikipedia/commons/thumb/4/45/Russia-Cultura.svg/960px-Russia-Cultura.svg.png" group-title="Federal",Россия К (1080p)
+https://live.smotrim.ru/vgtrk/0/kultura-hd/index.m3u8
+#EXTINF:-1 tvg-id="Russia24.ru" tvg-logo="https://upload.wikimedia.org/wikipedia/commons/thumb/6/66/Rossiya-24_Logo.svg/960px-Rossiya-24_Logo.svg.png" group-title="Federal",Россия 24 (1080p)
+https://live.smotrim.ru/vgtrk/0/russia24-hd/index.m3u8
+#EXTINF:-1 tvg-id="Zvezda.ru" tvg-logo="https://i.imgur.com/4PAcpfM.png" group-title="Federal",Звезда (1080p)
+https://tvchannelstream1.tvzvezda.ru/cdn/tvzvezda/playlist.m3u8
+#EXTINF:-1 tvg-id="Mir.ru" tvg-logo="https://i.imgur.com/AqWaJT8.png" group-title="Federal",Мир (1080p)
+http://hls.mirtv.cdnvideo.ru/mirtv-parampublish/mirtv_2500/playlist.m3u8
+#EXTINF:-1 tvg-id="Mir24.ru" tvg-logo="https://i.imgur.com/dj9c8Yd.png" group-title="Federal",Мир 24 (1080p)
+http://hls.mirtv.cdnvideo.ru/mirtv-parampublish/mir24_2500/playlist.m3u8
+"""
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36"
 
 
@@ -82,7 +102,7 @@ def pick_best(entries):
     best = {}
     for e in entries:
         cur = best.get(e["key"])
-        rank = lambda x: (x["height"], "+" not in line_name(x["extinf"]))  # при равном качестве — без сдвига времени
+        rank = lambda x: (x.get("fixed", False), x["height"], "+" not in line_name(x["extinf"]))  # при равном качестве — без сдвига времени
         if cur is None or rank(e) > rank(cur):
             best[e["key"]] = e
     return sorted(best.values(), key=lambda e: line_name(e["extinf"]).lower())
@@ -90,6 +110,7 @@ def pick_best(entries):
 
 # Порядок = порядок групп в IPTV Pro; неизвестные категории уходят в «Разное».
 GROUPS = {
+    "Federal": "Федеральные",
     "General": "Общие", "News": "Новости", "Sports": "Спорт", "Movies": "Кино", "Series": "Сериалы",
     "Entertainment": "Развлекательные", "Comedy": "Развлекательные", "Kids": "Детские",
     "Animation": "Детские", "Family": "Детские", "Documentary": "Познавательные",
@@ -112,7 +133,7 @@ def adapt(e):
 
 
 def render(entries):
-    rows = sorted(((*adapt(e), e) for e in entries), key=lambda r: (ORDER.index(r[0]), r[1].rpartition(",")[2].lower()))
+    rows = sorted(((*adapt(e), e) for e in entries), key=lambda r: (ORDER.index(r[0]), r[2].get("n", 0), r[1].rpartition(",")[2].lower()))
     out = ["#EXTM3U"]
     for _, extinf, e in rows:
         out += [extinf, *e["opts"], e["url"]]
@@ -128,8 +149,9 @@ def main():
                 raw.append(e)
     with ThreadPoolExecutor(64) as pool:
         alive = [e for e in pool.map(probe, raw) if e]
-    best = pick_best(alive)
-    if len(best) < 50:  # источник или сеть легли: не затираем рабочий плейлист пустым
+    fixed = [{**e, "fixed": True, "n": i} for i, e in enumerate(parse(FEDERAL))]
+    best = pick_best(alive + fixed)
+    if len(best) - len(fixed) < 50:  # источник или сеть легли: не затираем рабочий плейлист пустым
         sys.exit(f"Слишком мало живых каналов ({len(best)}), {OUT.name} не изменён")
     tmp = OUT.with_suffix(".tmp")
     tmp.write_text(render(best), encoding="utf-8")
@@ -153,6 +175,10 @@ http://b/x.m3u8
     es = parse(src)
     assert [e["key"] for e in es] == ["perviy.ru", "perviy.ru", "perviy.ru", "безid"]
     assert opts_headers(es[1]["opts"]) == {"Referer": "https://r/"}
+    fed = [{**e, "fixed": True} for e in parse(FEDERAL)]
+    assert len(fed) == 7 and fed[1]["opts"] and adapt(fed[0])[0] == "Федеральные"
+    sd_ntv = {"extinf": '#EXTINF:-1 tvg-id="NTV.ru@HD",NTV (4320p)', "opts": [], "url": "u", "key": "ntv.ru", "height": 4320}
+    assert pick_best([sd_ntv, fed[1]])[0]["url"] == "https://cdn.ntv.ru/ntv0/playlist.m3u8"
     best = pick_best(es)
     assert len(best) == 2 and best[1]["url"] == "http://a/hd.m3u8"
     assert "#EXTVLCOPT:http-referrer=https://r/\nhttp://a/hd.m3u8" in render(best)
